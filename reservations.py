@@ -11,7 +11,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,6 +20,7 @@ TICKET = re.compile(r'[a-z][a-z0-9-]{0,63}')
 HOST = '127.0.0.1'
 OLD_PATH = re.compile(r'/holds/([a-z][a-z0-9-]{0,63})')
 WORKFLOW_PATH = re.compile(r'/workflow-holds/([a-z][a-z0-9-]{0,63})')
+ELASTIC_PATH = re.compile(r'/elastic-holds/([a-z][a-z0-9-]{0,63})')
 RUN_PATH = re.compile(r'/workflow-runs/([a-z][a-z0-9-]{0,63})/'
                       r'([a-z][a-z0-9-]{0,63})')
 
@@ -99,10 +100,16 @@ def _process_witness(db_path):
 
 
 class Pool:
-    def __init__(self, path, capacity):
+    MAX_ELASTIC_TICKETS = 1024
+
+    def __init__(self, path, capacity, *, entitlement=None):
         if type(capacity) is not int or not 0 <= capacity < 2**63:
             raise ValueError('invalid capacity')
         self.path = path
+        if entitlement is not None:
+            if (type(entitlement) is not int
+                    or not 0 <= entitlement <= min(capacity, 4096)):
+                raise ValueError('invalid entitlement')
         with self._db() as db, db:
             db.execute('BEGIN IMMEDIATE')
             db.execute('CREATE TABLE IF NOT EXISTS capacity '
@@ -118,6 +125,11 @@ class Pool:
                        'ticket TEXT PRIMARY KEY, '
                        "decision TEXT NOT NULL CHECK(decision IN "
                        "('admitted','rejected','withdrawn')))")
+            # Elastic reservations have their own durable ticket namespace.
+            db.execute('CREATE TABLE IF NOT EXISTS elastic_holds ('
+                       'ticket TEXT PRIMARY KEY, '
+                       "decision TEXT NOT NULL CHECK(decision IN "
+                       "('admitted','rejected','withdrawn')))")
             # A protected managed reservation is bound to one actual worker
             # process.  The flock witness decides liveness; pid/starttime pin
             # the identity against PID reuse.
@@ -125,15 +137,89 @@ class Pool:
                        'ticket TEXT PRIMARY KEY, run_id TEXT NOT NULL, '
                        'pid INTEGER NOT NULL, starttime INTEGER, '
                        'witness TEXT NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS pool_config ('
+                       'id INTEGER PRIMARY KEY CHECK(id=1), '
+                       'entitlement INTEGER NOT NULL, explicit INTEGER NOT NULL)')
+            # Lending ledger.  direction='out' rows are units this pool has
+            # lent away; progress records how many have been returned.  An
+            # 'in' row is borrowed capacity; available is the part still
+            # usable for new jobs, while progress records units already
+            # handed back to the source.
+            db.execute('CREATE TABLE IF NOT EXISTS capacity_ledger ('
+                       'op TEXT PRIMARY KEY, direction TEXT NOT NULL, '
+                       'partner TEXT NOT NULL, units INTEGER NOT NULL, '
+                       'progress INTEGER NOT NULL, available INTEGER, '
+                       'state TEXT NOT NULL)')
+            row = db.execute(
+                'SELECT entitlement,explicit FROM pool_config').fetchone()
+            if row is None:
+                value = capacity if entitlement is None else entitlement
+                if entitlement is not None and self._normal_used(db) > value:
+                    raise ValueError(
+                        'entitlement does not fit existing normal holds')
+                was_explicit = 0 if entitlement is None else 1
+                db.execute('INSERT INTO pool_config VALUES (1,?,?)',
+                           (value, was_explicit))
+            else:
+                value, was_explicit = row
+                if entitlement is None:
+                    pass
+                elif was_explicit:
+                    if entitlement != value:
+                        raise ValueError('entitlement differs from existing pool')
+                else:
+                    # A pool that was opened with the implicit capacity
+                    # entitlement may be configured explicitly once, provided
+                    # the value still covers its existing normal holds.
+                    if self._normal_used(db) > entitlement:
+                        raise ValueError(
+                            'entitlement does not fit existing normal holds')
+                    db.execute('UPDATE pool_config SET entitlement=?, explicit=1 '
+                               'WHERE id=1', (entitlement,))
+                    value, was_explicit = entitlement, 1
+            self.entitlement = value
+            self.explicit_entitlement = bool(was_explicit)
 
-    def _db(self):
-        return closing(sqlite3.connect(self.path, timeout=2))
+    def _db(self, timeout=2):
+        return closing(sqlite3.connect(self.path, timeout=timeout))
 
-    def _used(self, db):
+    def _normal_used(self, db):
         return db.execute(
             'SELECT (SELECT COUNT(*) FROM holds) + '
             "(SELECT COUNT(*) FROM workflow_holds WHERE decision='admitted')"
         ).fetchone()[0]
+
+    def _elastic_used(self, db):
+        return db.execute(
+            "SELECT COUNT(*) FROM elastic_holds WHERE decision='admitted'"
+        ).fetchone()[0]
+
+    def _used(self, db):
+        return self._normal_used(db) + self._elastic_used(db)
+
+    def _ledger_totals(self, db):
+        entitlement = db.execute(
+            'SELECT entitlement FROM pool_config').fetchone()[0]
+        lent = db.execute(
+            "SELECT COALESCE(SUM(units - progress),0) FROM capacity_ledger "
+            "WHERE direction='out' AND state IN ('active','draining')"
+        ).fetchone()[0]
+        borrowed = db.execute(
+            "SELECT COALESCE(SUM(units - progress),0) FROM capacity_ledger "
+            "WHERE direction='in'").fetchone()[0]
+        active = db.execute(
+            "SELECT COALESCE(SUM(available),0) FROM capacity_ledger "
+            "WHERE direction='in'").fetchone()[0]
+        return entitlement - lent, borrowed, active, lent
+
+    def _has_room(self, db, normal, capacity):
+        own, borrowed, active, _lent = self._ledger_totals(db)
+        allowed = min(capacity, own + active)
+        if self._used(db) >= allowed:
+            return False
+        if normal and self._normal_used(db) >= own:
+            return False
+        return True
 
     def reserve(self, ticket):
         with self._db() as db, db:
@@ -141,11 +227,11 @@ class Pool:
             if db.execute('SELECT 1 FROM holds WHERE ticket=?', (ticket,)).fetchone():
                 return True
             capacity = db.execute('SELECT slots FROM capacity').fetchone()[0]
-            if self._used(db) >= capacity:
+            if not self._has_room(db, True, capacity):
                 # Both entry points hand over slots of protected reservations
                 # whose worker is confirmed gone before rejecting new work.
                 self._reclaim_dead(db)
-            if self._used(db) >= capacity:
+            if not self._has_room(db, True, capacity):
                 return False
             db.execute('INSERT INTO holds VALUES (?)', (ticket,))
             return True
@@ -157,6 +243,190 @@ class Pool:
     def tickets(self):
         with self._db() as db:
             return tuple(row[0] for row in db.execute('SELECT ticket FROM holds ORDER BY ticket'))
+
+    # -- lending ledger primitives used by CapacityExchange -----------------
+    #
+    # These run in their own SQLite write transaction.  The exchange layer
+    # additionally holds an advisory flock on each participating pool file,
+    # so only one exchange operation at a time can move capacity between the
+    # same two files.  Ordinary HTTP jobs never take that flock; they
+    # interleave through SQLite's own transaction locks.
+
+    def ledger_status(self, op, timeout=2):
+        """Return this operation's ledger row, None if absent, or 'unknown'."""
+        try:
+            with self._db(timeout) as db:
+                row = db.execute(
+                    'SELECT direction,partner,units,progress,available,state '
+                    'FROM capacity_ledger WHERE op=?', (op,)).fetchone()
+        except sqlite3.Error:
+            return 'unknown'
+        if row is None:
+            return None
+        return {'direction': row[0], 'partner': row[1], 'units': row[2],
+                'progress': row[3], 'available': row[4], 'state': row[5]}
+
+    def ledger_can_borrow(self, units, timeout=2):
+        """Check the receiving side's total borrowed entitlement limit."""
+        try:
+            with self._db(timeout) as db:
+                capacity = db.execute(
+                    'SELECT slots FROM capacity').fetchone()[0]
+                entitlement = db.execute(
+                    'SELECT entitlement FROM pool_config').fetchone()[0]
+                _own, borrowed, _active, _lent = self._ledger_totals(db)
+        except sqlite3.Error:
+            return 'unknown'
+        if entitlement + borrowed + units > capacity:
+            return 'blocked'
+        return 'ok'
+
+    def ledger_lend_out(self, op, target, units, timeout=2):
+        """Deduct the lent units from this pool's own entitlement."""
+        try:
+            with self._db(timeout) as db, db:
+                db.execute('BEGIN IMMEDIATE')
+                row = db.execute(
+                    'SELECT direction,partner,units,progress,state '
+                    'FROM capacity_ledger WHERE op=?', (op,)).fetchone()
+                if row is not None:
+                    if (row[0], row[1], row[2]) == ('out', target, units):
+                        return 'blocked' if row[3] > 0 else 'exists'
+                    return 'conflict'
+                capacity = db.execute(
+                    'SELECT slots FROM capacity').fetchone()[0]
+                own, _borrowed, active, lent = self._ledger_totals(db)
+                normal = self._normal_used(db)
+                used = self._used(db)
+                own_after = own - units
+                allowed_after = min(capacity, own_after + active)
+                if normal > own_after or used > allowed_after:
+                    return 'blocked'
+                db.execute('INSERT INTO capacity_ledger '
+                           "VALUES (?, 'out', ?, ?, 0, NULL, 'active')",
+                           (op, target, units))
+                return 'ok'
+        except sqlite3.Error:
+            return 'unknown'
+
+    def ledger_lend_in(self, op, source, units, timeout=2):
+        """Credit borrowed units to this receiving pool."""
+        try:
+            with self._db(timeout) as db, db:
+                db.execute('BEGIN IMMEDIATE')
+                row = db.execute(
+                    'SELECT direction,partner,units,progress,state '
+                    'FROM capacity_ledger WHERE op=?', (op,)).fetchone()
+                if row is not None:
+                    if (row[0], row[1], row[2]) == ('in', source, units):
+                        return 'exists'
+                    return 'conflict'
+                capacity = db.execute(
+                    'SELECT slots FROM capacity').fetchone()[0]
+                entitlement = db.execute(
+                    'SELECT entitlement FROM pool_config').fetchone()[0]
+                _own, borrowed, _active, _lent = self._ledger_totals(db)
+                if entitlement + borrowed + units > capacity:
+                    return 'blocked'
+                db.execute('INSERT INTO capacity_ledger '
+                           "VALUES (?, 'in', ?, ?, 0, ?, 'active')",
+                           (op, source, units, units))
+                return 'ok'
+        except sqlite3.Error:
+            return 'unknown'
+
+    def ledger_rollback_out(self, op, timeout=2):
+        """Undo a not-yet-returned outgoing deduction."""
+        try:
+            with self._db(timeout) as db, db:
+                db.execute('BEGIN IMMEDIATE')
+                row = db.execute(
+                    "SELECT units,progress FROM capacity_ledger "
+                    "WHERE op=? AND direction='out'", (op,)).fetchone()
+                if row is None:
+                    return 'gone'
+                if row[1] != 0:
+                    return 'partial'
+                db.execute("DELETE FROM capacity_ledger "
+                           "WHERE op=? AND direction='out'", (op,))
+                return 'ok'
+        except sqlite3.Error:
+            return 'unknown'
+
+    def ledger_recall_mask(self, op, timeout=2):
+        """Exclude all remaining borrowed units of op from new admissions."""
+        try:
+            with self._db(timeout) as db, db:
+                db.execute('BEGIN IMMEDIATE')
+                row = db.execute(
+                    "SELECT 1 FROM capacity_ledger "
+                    "WHERE op=? AND direction='in'", (op,)).fetchone()
+                if row is None:
+                    return 'missing'
+                db.execute("UPDATE capacity_ledger SET available=0, "
+                           "state='draining' WHERE op=? AND direction='in'",
+                           (op,))
+                return 'ok'
+        except sqlite3.Error:
+            return 'unknown'
+
+    def ledger_recall_return(self, op, timeout=2):
+        """Return the free portion of this pool's borrowed units.
+
+        The returned units are deducted from the borrowed side first: they
+        are no longer outstanding even before the source pool records the
+        matching credit.  Until that credit lands the units are usable on
+        neither side.
+        """
+        try:
+            with self._db(timeout) as db, db:
+                db.execute('BEGIN IMMEDIATE')
+                row = db.execute(
+                    "SELECT units,progress FROM capacity_ledger "
+                    "WHERE op=? AND direction='in'", (op,)).fetchone()
+                if row is None:
+                    return 'missing'
+                units, progress = row
+                remaining = units - progress
+                capacity = db.execute(
+                    'SELECT slots FROM capacity').fetchone()[0]
+                _own, borrowed, _active, _lent = self._ledger_totals(db)
+                entitlement = db.execute(
+                    'SELECT entitlement FROM pool_config').fetchone()[0]
+                own = entitlement - _lent
+                used = self._used(db)
+                free = own + borrowed - used
+                give = min(remaining, max(0, free))
+                if give > 0:
+                    db.execute("UPDATE capacity_ledger SET progress=progress+?, "
+                               "available=0, state='draining' "
+                               "WHERE op=? AND direction='in'", (give, op))
+                return {'units': units, 'progress': progress + give,
+                        'remaining': remaining - give, 'returned': give}
+        except sqlite3.Error:
+            return 'unknown'
+
+    def ledger_recall_credit(self, op, up_to, timeout=2):
+        """Record on the source side units already returned by the receiver."""
+        try:
+            with self._db(timeout) as db, db:
+                db.execute('BEGIN IMMEDIATE')
+                row = db.execute(
+                    "SELECT units,progress,partner FROM capacity_ledger "
+                    "WHERE op=? AND direction='out'", (op,)).fetchone()
+                if row is None:
+                    return 'missing'
+                units, progress, _partner = row
+                target = min(units, up_to)
+                if target < progress:
+                    return 'conflict'
+                if target > progress:
+                    db.execute("UPDATE capacity_ledger SET progress=? "
+                               "WHERE op=? AND direction='out'", (target, op))
+                    progress = target
+                return {'units': units, 'progress': progress}
+        except sqlite3.Error:
+            return 'unknown'
 
     def _reclaim_dead(self, db):
         """Reclaim protected reservations whose worker exit is confirmed.
@@ -177,26 +447,69 @@ class Pool:
         """Return the durable decision for this managed application."""
         with self._db() as db, db:
             db.execute('BEGIN IMMEDIATE')
-            row = db.execute('SELECT decision FROM workflow_holds WHERE ticket=?',
+            return self._decide(db, 'workflow_holds', ticket, normal=True)
+
+    def _decide(self, db, table, ticket, normal):
+        """Apply the durable first decision of a normal or elastic ticket."""
+        row = db.execute('SELECT decision FROM %s WHERE ticket=?' % table,
+                         (ticket,)).fetchone()
+        if row is not None:
+            decision = row[0]
+            if decision == _DECISION_ADMITTED:
+                return 204
+            if decision == _DECISION_REJECTED:
+                # A durable rejection is replayed even if later capacity
+                # reclamation made room; only a fresh ticket can take it.
+                return 409
+            return 410
+        capacity = db.execute('SELECT slots FROM capacity').fetchone()[0]
+        if not self._has_room(db, normal, capacity):
+            # Before rejecting the new application, hand over the slots of
+            # protected reservations whose worker is confirmed gone.
+            self._reclaim_dead(db)
+        if not self._has_room(db, normal, capacity):
+            db.execute("INSERT INTO %s VALUES (?, 'rejected')" % table, (ticket,))
+            return 409
+        db.execute("INSERT INTO %s VALUES (?, 'admitted')" % table, (ticket,))
+        return 204
+
+    def elastic_put(self, ticket):
+        """Admit or reject an elastic ticket; its decision is durable."""
+        with self._db() as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT 1 FROM elastic_holds WHERE ticket=?',
+                             (ticket,)).fetchone()
+            if row is None:
+                count = db.execute(
+                    'SELECT COUNT(*) FROM elastic_holds').fetchone()[0]
+                if count >= self.MAX_ELASTIC_TICKETS:
+                    # Full ticket registry: no new decision, no new record.
+                    return 409
+            return self._decide(db, 'elastic_holds', ticket, normal=False)
+
+    def elastic_delete(self, ticket):
+        """Release an elastic slot and durably forbid future admission.
+
+        An admitted ticket becomes permanently withdrawn (later PUT replays
+        410).  A never-seen ticket records a withdrawal.  A rejected ticket
+        replies 204 but keeps its durable rejection, so it still replays 409.
+        """
+        with self._db() as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT decision FROM elastic_holds WHERE ticket=?',
                              (ticket,)).fetchone()
             if row is not None:
-                decision = row[0]
-                if decision == _DECISION_ADMITTED:
-                    return 204
-                if decision == _DECISION_REJECTED:
-                    # A durable rejection is replayed even if later capacity
-                    # reclamation made room; only a fresh ticket can take it.
-                    return 409
-                return 410
-            capacity = db.execute('SELECT slots FROM capacity').fetchone()[0]
-            if self._used(db) >= capacity:
-                # Before rejecting the new application, hand over the slots of
-                # protected reservations whose worker is confirmed gone.
-                self._reclaim_dead(db)
-            if self._used(db) >= capacity:
-                db.execute("INSERT INTO workflow_holds VALUES (?, 'rejected')", (ticket,))
+                if row[0] == _DECISION_ADMITTED:
+                    db.execute(
+                        "UPDATE elastic_holds SET decision='withdrawn' "
+                        'WHERE ticket=?', (ticket,))
+                return 204
+            count = db.execute('SELECT COUNT(*) FROM elastic_holds').fetchone()[0]
+            if count >= self.MAX_ELASTIC_TICKETS:
+                # The cap includes decisions left by unknown-ticket deletes.
                 return 409
-            db.execute("INSERT INTO workflow_holds VALUES (?, 'admitted')", (ticket,))
+            db.execute("INSERT INTO elastic_holds VALUES (?, 'withdrawn')",
+                       (ticket,))
             return 204
 
     def workflow_run_put(self, ticket, run_id, witness, claim_pid, claim_start):
@@ -283,11 +596,14 @@ def handler(pool):
         def do_PUT(self):
             old = OLD_PATH.fullmatch(self.path)
             managed = WORKFLOW_PATH.fullmatch(self.path)
+            elastic = ELASTIC_PATH.fullmatch(self.path)
             run = RUN_PATH.fullmatch(self.path)
             if old is not None:
                 self._reply(204 if pool.reserve(old.group(1)) else 409)
             elif managed is not None:
                 self._reply(pool.workflow_put(managed.group(1)))
+            elif elastic is not None:
+                self._reply(pool.elastic_put(elastic.group(1)))
             elif run is not None:
                 try:
                     length = int(self.headers.get('Content-Length') or 0)
@@ -307,11 +623,14 @@ def handler(pool):
         def do_DELETE(self):
             old = OLD_PATH.fullmatch(self.path)
             managed = WORKFLOW_PATH.fullmatch(self.path)
+            elastic = ELASTIC_PATH.fullmatch(self.path)
             if old is not None:
                 pool.release(old.group(1))
                 self._reply(204)
             elif managed is not None:
                 self._reply(pool.workflow_delete(managed.group(1)))
+            elif elastic is not None:
+                self._reply(pool.elastic_delete(elastic.group(1)))
             else:
                 self._reply(404)
 
@@ -742,6 +1061,400 @@ class DurableCoordinator:
             phases[step['position']] = 'released'
         self._set_run_state(ticket, 'released')
         return 'released'
+
+
+# ---------------------------------------------------------------------------
+# Operator-driven capacity exchange between independent pools
+# ---------------------------------------------------------------------------
+#
+# The exchange state file records which pool name maps to which pool file and
+# one durable decision row per operation id.  Pool files additionally carry a
+# lending ledger, so even if the operator process dies mid-operation the
+# durable per-pool facts (deducted, credited, masked, returned) are the source
+# of truth.  Every operation takes advisory flocks on the involved pool files;
+# a lock that cannot be had within the operator budget yields ``unknown`` and
+# the operation is resumed by retrying with the same id.
+
+_EXCHANGE_MAX_OPS = 256
+# Any operator call that cannot confirm its effect returns ``unknown`` well
+# within this budget; the same id retries later.  Both the advisory flock on
+# pool files and the SQLite transactions draw from the same deadline.
+_EXCHANGE_LOCK_TIMEOUT = 1.5
+_EXCHANGE_CALL_BUDGET = 1.5
+
+
+def _remaining(deadline):
+    return max(0.05, deadline - time.monotonic())
+
+
+class _PoolLockTimeout(Exception):
+    pass
+
+
+def _canonical(path):
+    return os.path.abspath(os.fspath(path))
+
+
+@contextmanager
+def _file_locks(paths, timeout=_EXCHANGE_LOCK_TIMEOUT):
+    """Hold an advisory exclusive flock on every distinct path.
+
+    Acquisition order is fixed (sorted) so two operators can never deadlock.
+    The whole attempt is bounded: a file held elsewhere makes the operation
+    report ``unknown`` well inside the two-second budget.
+    """
+    acquired = []
+    deadline = time.monotonic() + timeout
+    try:
+        for path in sorted({_canonical(p) for p in paths}):
+            descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                while True:
+                    try:
+                        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        acquired.append(descriptor)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            raise _PoolLockTimeout()
+                        time.sleep(0.02)
+            except BaseException:
+                os.close(descriptor)
+                raise
+        yield
+    finally:
+        for descriptor in acquired:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+
+
+def _derive_lend_state(source_row, target_row):
+    """Map durable ledger rows for one op to the operator-facing state."""
+    if source_row is None or target_row is None:
+        return None
+    if (target_row['progress'] >= target_row['units']
+            and source_row['progress'] >= source_row['units']):
+        return 'returned'
+    if target_row['available'] == 0 or source_row['state'] == 'draining':
+        return 'draining'
+    return 'active'
+
+
+class CapacityExchange:
+    """Lend spare entitlement between pools of one operator deployment.
+
+    ``path`` is local operator state; ``pools`` maps 2-8 pool names to
+    ``Pool`` instances that were configured with an explicit entitlement.
+    """
+
+    MAX_POOLS = 8
+
+    def __init__(self, path, pools):
+        try:
+            path_text = os.fspath(path)
+        except TypeError:
+            raise ValueError('invalid exchange path') from None
+        if not isinstance(path_text, str):
+            raise ValueError('invalid exchange path')
+        parent = os.path.dirname(os.path.abspath(path_text))
+        if not os.path.isdir(parent):
+            raise ValueError('exchange path directory does not exist')
+        try:
+            items = list(pools.items())
+        except AttributeError:
+            raise ValueError('expected a mapping of 2-8 pools') from None
+        if not 2 <= len(items) <= self.MAX_POOLS:
+            raise ValueError('expected a mapping of 2-8 pools')
+        names, files = set(), set()
+        for name, pool in items:
+            if not isinstance(name, str) or not TICKET.fullmatch(name):
+                raise ValueError('invalid pool name')
+            if not isinstance(pool, Pool) or not pool.explicit_entitlement:
+                raise ValueError('pool %r has no explicit entitlement' % name)
+            canonical = _canonical(pool.path)
+            if name in names:
+                raise ValueError('duplicate pool name')
+            names.add(name)
+            files.add(canonical)
+        if len(files) != len(items):
+            raise ValueError('pool files must be distinct')
+        if _canonical(path_text) in files:
+            raise ValueError('exchange path must not be a pool file')
+        self.path = path_text
+        self.pools = dict(items)
+        self._lock_path = path_text + '.lock'
+        # Make sure the serialization lock file exists before any caller
+        # tries to flock it.
+        os.close(os.open(self._lock_path, os.O_RDWR | os.O_CREAT, 0o600))
+        # Constructors for the same state file also serialize, so concurrent
+        # processes cannot race on table creation or mapping registration.
+        with self._serialized():
+            with self._db() as db, db:
+                db.execute('BEGIN IMMEDIATE')
+                db.execute('CREATE TABLE IF NOT EXISTS exchange_pools ('
+                           'name TEXT PRIMARY KEY, path TEXT NOT NULL)')
+                # state is one of pending/blocked/active/draining/returned.
+                # uncertain marks an attempt whose effect was not confirmed.
+                db.execute('CREATE TABLE IF NOT EXISTS exchange_ops ('
+                           'op TEXT PRIMARY KEY, source TEXT NOT NULL, '
+                           'target TEXT NOT NULL, units INTEGER NOT NULL, '
+                           'state TEXT NOT NULL, uncertain INTEGER NOT NULL)')
+                stored = dict(db.execute(
+                    'SELECT name,path FROM exchange_pools').fetchall())
+                wanted = {name: _canonical(pool.path)
+                          for name, pool in self.pools.items()}
+                if stored:
+                    if stored != wanted:
+                        raise ValueError(
+                            'pool mapping differs from the registered exchange')
+                else:
+                    for name, value in wanted.items():
+                        db.execute('INSERT INTO exchange_pools VALUES (?,?)',
+                                   (name, value))
+
+    def _db(self):
+        return closing(sqlite3.connect(self.path, timeout=2))
+
+    @contextmanager
+    def _serialized(self):
+        """Serialize all operator calls that share this exchange file."""
+        descriptor = os.open(self._lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(descriptor)
+
+    def _read_op(self, op):
+        with self._db() as db:
+            row = db.execute(
+                'SELECT source,target,units,state,uncertain '
+                'FROM exchange_ops WHERE op=?', (op,)).fetchone()
+        if row is None:
+            return None
+        return {'source': row[0], 'target': row[1], 'units': row[2],
+                'state': row[3], 'uncertain': bool(row[4])}
+
+    def _write_op(self, op, state=None, uncertain=None):
+        with self._db() as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            if state is not None:
+                db.execute('UPDATE exchange_ops SET state=? WHERE op=?',
+                           (state, op))
+            if uncertain is not None:
+                db.execute('UPDATE exchange_ops SET uncertain=? WHERE op=?',
+                           (1 if uncertain else 0, op))
+
+    def _register(self, op, source, target, units):
+        with self._db() as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute(
+                'SELECT source,target,units,state,uncertain '
+                'FROM exchange_ops WHERE op=?', (op,)).fetchone()
+            if row is not None:
+                if tuple(row[:3]) != (source, target, units):
+                    raise ValueError(
+                        'operation id is bound to different arguments')
+                return {'source': row[0], 'target': row[1], 'units': row[2],
+                        'state': row[3], 'uncertain': bool(row[4])}
+            count = db.execute('SELECT COUNT(*) FROM exchange_ops').fetchone()[0]
+            if count >= _EXCHANGE_MAX_OPS:
+                raise ValueError('too many exchange operation ids')
+            db.execute("INSERT INTO exchange_ops VALUES (?,?,?,?, 'pending', 0)",
+                       (op, source, target, units))
+            return {'source': source, 'target': target, 'units': units,
+                    'state': 'pending', 'uncertain': False}
+
+    # -- lending ------------------------------------------------------------
+
+    def lend(self, op, source, target, units):
+        if not isinstance(op, str) or not TICKET.fullmatch(op):
+            raise ValueError('invalid operation id')
+        if not isinstance(source, str) or not TICKET.fullmatch(source):
+            raise ValueError('invalid source pool name')
+        if not isinstance(target, str) or not TICKET.fullmatch(target):
+            raise ValueError('invalid target pool name')
+        if source not in self.pools:
+            raise ValueError('source pool is not registered')
+        if target not in self.pools:
+            raise ValueError('target pool is not registered')
+        if source == target:
+            raise ValueError('source and target must differ')
+        if type(units) is not int or not 1 <= units <= 4096:
+            raise ValueError('units must be an integer in 1..4096')
+        with self._serialized():
+            record = self._register(op, source, target, units)
+            if record['state'] in ('draining', 'returned'):
+                # Recall already started; a lend retry never lends again.
+                return record['state']
+            return self._lend(op, record)
+
+    def _lend(self, op, record):
+        source = self.pools[record['source']]
+        target = self.pools[record['target']]
+        units = record['units']
+        deadline = time.monotonic() + _EXCHANGE_CALL_BUDGET
+        try:
+            with _file_locks((source.path, target.path)):
+                result = self._apply_lend(op, record, source, target, units,
+                                          deadline)
+        except _PoolLockTimeout:
+            self._write_op(op, uncertain=True)
+            return 'unknown'
+        if result == 'active':
+            self._write_op(op, state='active', uncertain=False)
+        elif result == 'blocked':
+            self._write_op(op, state='blocked', uncertain=False)
+        elif result == 'draining' or result == 'returned':
+            self._write_op(op, state=result, uncertain=False)
+        else:
+            self._write_op(op, uncertain=True)
+        return result
+
+    def _apply_lend(self, op, record, source, target, units, deadline):
+        source_row = source.ledger_status(op, _remaining(deadline))
+        target_row = target.ledger_status(op, _remaining(deadline))
+        if source_row == 'unknown' or target_row == 'unknown':
+            return 'unknown'
+        if source_row is not None and target_row is not None:
+            # A recall may have returned units on the receiving side but
+            # died before crediting the source.  Finish that credit here so
+            # a lend retry reports the true state instead of losing units.
+            if target_row['progress'] > source_row['progress']:
+                status = source.ledger_recall_credit(
+                    op, target_row['progress'], _remaining(deadline))
+                if not isinstance(status, dict):
+                    return 'unknown'
+                source_row = source.ledger_status(op, _remaining(deadline))
+                if source_row == 'unknown':
+                    return 'unknown'
+        derived = _derive_lend_state(source_row, target_row)
+        if derived is not None:
+            return derived
+        if source_row is not None:
+            # The source deduction committed, but the receiving credit did
+            # not.  Finish the credit, or undo the deduction when the target
+            # can no longer take the units.
+            status = target.ledger_lend_in(op, record['source'], units,
+                                           _remaining(deadline))
+            if status in ('ok', 'exists'):
+                return 'active'
+            if status == 'blocked':
+                if source.ledger_rollback_out(op, _remaining(deadline)) == 'ok':
+                    return 'blocked'
+                return 'unknown'
+            return 'unknown'
+        if target_row is not None:
+            # A receiving credit without a source deduction can never have
+            # been produced by this implementation; refuse to guess.
+            return 'unknown'
+        status = target.ledger_can_borrow(units, _remaining(deadline))
+        if status == 'unknown':
+            return 'unknown'
+        if status == 'blocked':
+            return 'blocked'
+        status = source.ledger_lend_out(op, record['target'], units,
+                                        _remaining(deadline))
+        if status == 'unknown':
+            return 'unknown'
+        if status == 'blocked':
+            return 'blocked'
+        if status == 'conflict':
+            return 'unknown'
+        status = target.ledger_lend_in(op, record['source'], units,
+                                       _remaining(deadline))
+        if status in ('ok', 'exists'):
+            return 'active'
+        if status == 'blocked':
+            if source.ledger_rollback_out(op, _remaining(deadline)) == 'ok':
+                return 'blocked'
+            return 'unknown'
+        return 'unknown'
+
+    # -- recall -------------------------------------------------------------
+
+    def recall(self, op):
+        if not isinstance(op, str) or not TICKET.fullmatch(op):
+            raise ValueError('invalid operation id')
+        with self._serialized():
+            record = self._read_op(op)
+            if record is None:
+                raise ValueError('operation id is not registered')
+            if record['state'] == 'returned':
+                return 'returned'
+            if record['state'] == 'blocked':
+                raise ValueError('operation did not lend')
+            return self._recall(op, record)
+
+    def _recall(self, op, record):
+        deadline = time.monotonic() + _EXCHANGE_CALL_BUDGET
+        source = self.pools[record['source']]
+        target = self.pools[record['target']]
+        try:
+            with _file_locks((source.path, target.path)):
+                return self._apply_recall(op, record, source, target, deadline)
+        except _PoolLockTimeout:
+            return 'unknown'
+
+    def _apply_recall(self, op, record, source, target, deadline):
+        source_row = source.ledger_status(op, _remaining(deadline))
+        target_row = target.ledger_status(op, _remaining(deadline))
+        if source_row == 'unknown' or target_row == 'unknown':
+            return 'unknown'
+        if source_row is None and target_row is None:
+            if record['state'] == 'pending':
+                # The lend was registered but its outcome was never
+                # confirmed; only repeating lend with this id may resolve it.
+                return 'unknown'
+            if record['uncertain']:
+                return 'unknown'
+            raise ValueError('operation did not lend')
+        if source_row is None:
+            return 'unknown'
+        if target_row is None:
+            # Finish the receiving credit of a lend interrupted mid-way so
+            # the units can be returned instead of being stranded.
+            status = target.ledger_lend_in(op, record['source'],
+                                           source_row['units'],
+                                           _remaining(deadline))
+            if status == 'blocked':
+                if source.ledger_rollback_out(op, _remaining(deadline)) == 'ok':
+                    self._write_op(op, state='blocked', uncertain=False)
+                    raise ValueError('operation did not lend')
+                return 'unknown'
+            if status not in ('ok', 'exists'):
+                return 'unknown'
+            target_row = target.ledger_status(op, _remaining(deadline))
+            if target_row in (None, 'unknown'):
+                return 'unknown'
+        if record['state'] == 'pending':
+            self._write_op(op, state='active', uncertain=False)
+        # From here the remaining units of this lend may never admit new
+        # work again, no matter how the operator process ends or retries.
+        if target.ledger_recall_mask(op, _remaining(deadline)) != 'ok':
+            return 'unknown'
+        outcome = target.ledger_recall_return(op, _remaining(deadline))
+        if not isinstance(outcome, dict):
+            return 'unknown'
+        credit = source.ledger_recall_credit(op, outcome['progress'],
+                                              _remaining(deadline))
+        if not isinstance(credit, dict):
+            return 'unknown'
+        if outcome['remaining'] == 0:
+            self._write_op(op, state='returned')
+            return 'returned'
+        self._write_op(op, state='draining')
+        return 'draining'
 
 
 # ---------------------------------------------------------------------------
