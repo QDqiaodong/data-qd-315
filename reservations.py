@@ -150,6 +150,23 @@ class Pool:
                        'partner TEXT NOT NULL, units INTEGER NOT NULL, '
                        'progress INTEGER NOT NULL, available INTEGER, '
                        'state TEXT NOT NULL)')
+            # Gang-queue occupancy lives in the pool file itself so that the
+            # ordinary HTTP entry points keep enforcing queue grants and the
+            # head-of-queue floor even when no GangQueue process is running.
+            # One row per queue ticket granted in this pool; slots may be > 1
+            # because a gang combination can request several slots per pool.
+            db.execute('CREATE TABLE IF NOT EXISTS gang_holds ('
+                       'ticket TEXT PRIMARY KEY, slots INTEGER NOT NULL, '
+                       'queue_path TEXT NOT NULL)')
+            # At most one active head floor per pool file: the preferred
+            # combination of the earliest still-waiting queue ticket.
+            db.execute('CREATE TABLE IF NOT EXISTS gang_floor ('
+                       'id INTEGER PRIMARY KEY CHECK(id=1), '
+                       'head_ticket TEXT NOT NULL, need INTEGER NOT NULL)')
+            # Binds this pool file to exactly one gang queue state file.
+            db.execute('CREATE TABLE IF NOT EXISTS gang_registry ('
+                       'id INTEGER PRIMARY KEY CHECK(id=1), '
+                       'queue_path TEXT NOT NULL)')
             row = db.execute(
                 'SELECT entitlement,explicit FROM pool_config').fetchone()
             if row is None:
@@ -184,9 +201,12 @@ class Pool:
         return closing(sqlite3.connect(self.path, timeout=timeout))
 
     def _normal_used(self, db):
+        # Gang slots count as ordinary (own-entitlement) occupancy as well as
+        # total occupancy: every granted gang slot is one normal slot too.
         return db.execute(
             'SELECT (SELECT COUNT(*) FROM holds) + '
-            "(SELECT COUNT(*) FROM workflow_holds WHERE decision='admitted')"
+            "(SELECT COUNT(*) FROM workflow_holds WHERE decision='admitted') + "
+            'COALESCE((SELECT SUM(slots) FROM gang_holds), 0)'
         ).fetchone()[0]
 
     def _elastic_used(self, db):
@@ -212,14 +232,180 @@ class Pool:
             "WHERE direction='in'").fetchone()[0]
         return entitlement - lent, borrowed, active, lent
 
-    def _has_room(self, db, normal, capacity):
+    def _ledger_margins(self, db, capacity):
+        """Real old-rule margins: own normal quota and admissible total."""
         own, borrowed, active, _lent = self._ledger_totals(db)
         allowed = min(capacity, own + active)
-        if self._used(db) >= allowed:
+        normal_used = self._normal_used(db)
+        used = normal_used + self._elastic_used(db)
+        return own, allowed, normal_used, used
+
+    def _floor_amounts(self, db, capacity):
+        """Live head-floor protection in the normal and total margins.
+
+        The protected part is recomputed from the current margins on every
+        decision, so releases, worker reclamation, lending and recalls move
+        the floor as the available margins change.  Negative margins clamp
+        to zero.
+        """
+        row = db.execute('SELECT need FROM gang_floor WHERE id=1').fetchone()
+        if row is None:
+            return 0, 0
+        need = int(row[0])
+        own, allowed, normal_used, used = self._ledger_margins(db, capacity)
+        normal_free = own - normal_used
+        total_free = allowed - used
+        return (min(need, max(0, normal_free)),
+                min(need, max(0, total_free)))
+
+    def _has_room(self, db, normal, capacity, slots=1, floor=True):
+        own, allowed, normal_used, used = self._ledger_margins(db, capacity)
+        if used + slots > allowed:
             return False
-        if normal and self._normal_used(db) >= own:
+        if normal and normal_used + slots > own:
             return False
+        if floor:
+            # A new normal application (and every later queue job) takes its
+            # slots outside BOTH protected margins; elastic work only crosses
+            # the total-margin floor.  The head's own grant passes floor=False
+            # because the floor exists for that very combination.
+            floor_normal, floor_total = self._floor_amounts(db, capacity)
+            if normal and normal_used + slots > own - floor_normal:
+                return False
+            if used + slots > allowed - floor_total:
+                return False
         return True
+
+    # -- gang-queue durable primitives -------------------------------------
+    #
+    # These run in their own SQLite write transactions on the pool file, so
+    # queue grants occupy exactly the same real capacity that every old entry
+    # sees.  The queue additionally takes an advisory flock on the involved
+    # pool files while scheduling; an external holder of that flock makes the
+    # facet unconfirmable and dispatch returns unknown without writing any
+    # rejection.
+
+    def gang_register_queue(self, queue_path):
+        """Bind this pool file to exactly one gang queue state file."""
+        try:
+            with self._db() as db, db:
+                db.execute('BEGIN IMMEDIATE')
+                row = db.execute(
+                    'SELECT queue_path FROM gang_registry WHERE id=1'
+                ).fetchone()
+                if row is None:
+                    db.execute(
+                        'INSERT INTO gang_registry(id, queue_path) '
+                        'VALUES (1, ?)', (queue_path,))
+                elif row[0] != queue_path:
+                    raise ValueError(
+                        'pool file already belongs to another gang queue')
+            return 'ok'
+        except sqlite3.Error:
+            return 'unknown'
+
+    def gang_snapshot(self, timeout=2):
+        """Read-only decision facet of this pool (real margins + floor)."""
+        with self._db(timeout) as db:
+            capacity = db.execute(
+                'SELECT slots FROM capacity').fetchone()[0]
+            own, allowed, normal_used, used = self._ledger_margins(
+                db, capacity)
+            elastic_used = self._elastic_used(db)
+            floor_row = db.execute(
+                'SELECT head_ticket, need FROM gang_floor WHERE id=1'
+            ).fetchone()
+            floor_normal, floor_total = self._floor_amounts(db, capacity)
+        return {
+            'capacity': capacity,
+            'own': own,
+            'allowed_total': allowed,
+            'normal_used': normal_used,
+            'elastic_used': elastic_used,
+            'total_used': normal_used + elastic_used,
+            'normal_free': own - normal_used,
+            'total_free': allowed - used,
+            'floor_head': floor_row[0] if floor_row is not None else None,
+            'floor_need': int(floor_row[1]) if floor_row is not None else 0,
+            'floor_normal': floor_normal,
+            'floor_total': floor_total,
+        }
+
+    def gang_can_take(self, slots, floor_aware, timeout=2):
+        """Apply the old capacity rules (plus optional head floor) to slots."""
+        if type(slots) is not int or not 1 <= slots <= 4096:
+            raise ValueError('invalid gang slot count')
+        with self._db(timeout) as db:
+            capacity = db.execute(
+                'SELECT slots FROM capacity').fetchone()[0]
+            return self._has_room(db, True, capacity, slots=slots,
+                                  floor=floor_aware)
+
+    def gang_grant(self, ticket, slots, queue_path, *, floor):
+        """Durably deduct ``slots`` for a queue ticket in this pool.
+
+        Returns ``ok`` on a new deduction, ``exists`` when a previous publish
+        already recorded the identical row (idempotent retry), ``full`` when
+        the real/floor-aware rules reject the slots, ``conflict`` when the
+        ticket is bound to different slot counts, or ``unknown`` on a
+        persistent SQLite failure.
+        """
+        if (not isinstance(ticket, str) or not TICKET.fullmatch(ticket)
+                or type(slots) is not int or not 1 <= slots <= 4096):
+            raise ValueError('invalid gang grant arguments')
+        try:
+            with self._db(1.8) as db, db:
+                db.execute('BEGIN IMMEDIATE')
+                row = db.execute(
+                    'SELECT slots FROM gang_holds WHERE ticket=?',
+                    (ticket,)).fetchone()
+                if row is not None:
+                    return 'exists' if row[0] == slots else 'conflict'
+                capacity = db.execute(
+                    'SELECT slots FROM capacity').fetchone()[0]
+                if not self._has_room(db, True, capacity, slots=slots,
+                                      floor=floor):
+                    return 'full'
+                db.execute('INSERT INTO gang_holds '
+                           '(ticket, slots, queue_path) VALUES (?, ?, ?)',
+                           (ticket, slots, queue_path))
+                return 'ok'
+        except sqlite3.Error:
+            return 'unknown'
+
+    def gang_release(self, ticket):
+        """Delete a queue ticket's slot row in this pool; idempotent."""
+        try:
+            with self._db(2) as db, db:
+                db.execute('BEGIN IMMEDIATE')
+                db.execute('DELETE FROM gang_holds WHERE ticket=?', (ticket,))
+            return 'ok'
+        except sqlite3.Error:
+            return 'unknown'
+
+    def gang_set_floor(self, head_ticket, need):
+        """Install/replace the head's preferred-combo floor in this pool."""
+        if type(need) is not int or not 1 <= need <= 4096:
+            raise ValueError('invalid floor need')
+        try:
+            with self._db(2) as db, db:
+                db.execute('BEGIN IMMEDIATE')
+                db.execute('INSERT OR REPLACE INTO gang_floor '
+                           '(id, head_ticket, need) VALUES (1, ?, ?)',
+                           (head_ticket, need))
+            return 'ok'
+        except sqlite3.Error:
+            return 'unknown'
+
+    def gang_clear_floor(self):
+        """Remove the active head floor from this pool."""
+        try:
+            with self._db(2) as db, db:
+                db.execute('BEGIN IMMEDIATE')
+                db.execute('DELETE FROM gang_floor WHERE id=1')
+            return 'ok'
+        except sqlite3.Error:
+            return 'unknown'
 
     def reserve(self, ticket):
         with self._db() as db, db:
@@ -2050,3 +2236,523 @@ class RollingPool:
             sock.close()
         except OSError:
             pass
+
+
+# ---------------------------------------------------------------------------
+# Restartable gang (multi-pool) batch queue with head-of-queue floor
+# ---------------------------------------------------------------------------
+#
+# A gang job starts only when one of its 1-4 preference-ordered combinations
+# fits across all named pools at once.  The queue state file is independent
+# of every pool file; each pool file keeps the actual slot rows and the active
+# head floor, so the legacy HTTP entries enforce the same occupancy and floor
+# rules even while no queue process is alive.  All scheduling for one queue
+# path is serialized by an advisory lock on ``<queue>.lock``; the per-pool
+# flocks taken during a dispatch additionally detect a pool file held by an
+# external process and bound the unknown-result latency to the 2s budget.
+
+_GANG_MAX_TICKETS = 1024
+_GANG_MAX_ALTERNATIVES = 4
+_GANG_MAX_COMBO_GROUPS = 8
+_GANG_MAX_SLOTS = 4096
+# A dispatch that cannot confirm a relevant pool answers unknown inside 2s.
+_GANG_LOCK_TIMEOUT = 1.25
+_GANG_DISPATCH_BUDGET = 1.9
+
+
+class _GangUnconfirmable(Exception):
+    """A relevant pool's state could not be confirmed in time."""
+
+
+def _gang_parse_combo(value):
+    return tuple(tuple((name, int(slots))) for name, slots in json.loads(value))
+
+
+def _gang_dump_combo(combo):
+    return json.dumps([[name, int(slots)] for name, slots in combo])
+
+
+def _gang_parse_alternatives(value):
+    return tuple(
+        tuple((name, int(slots)) for name, slots in combo)
+        for combo in json.loads(value))
+
+
+def _gang_dump_alternatives(alternatives):
+    return json.dumps([
+        [[name, int(slots)] for name, slots in combo]
+        for combo in alternatives])
+
+
+class GangQueue:
+    """Durable, restartable queue of multi-pool gang batch jobs.
+
+    ``path`` is the queue state file; ``pools`` maps 2-8 pool names to the
+    :class:`Pool` objects backing them.  Pool files must be pairwise distinct
+    and distinct from the queue file, and each pool file may be bound to at
+    most one queue.  Name-to-file correspondence is persisted and checked on
+    every reopen.
+    """
+
+    MAX_TICKETS = _GANG_MAX_TICKETS
+
+    def __init__(self, path, pools):
+        try:
+            path_text = os.fspath(path)
+        except TypeError:
+            raise ValueError('invalid queue path') from None
+        if not isinstance(path_text, str) or not path_text:
+            raise ValueError('invalid queue path')
+        parent = os.path.dirname(os.path.abspath(path_text))
+        if not os.path.isdir(parent):
+            raise ValueError('queue path directory does not exist')
+        try:
+            items = list(pools.items())
+        except AttributeError:
+            raise ValueError('expected a mapping of 2-8 pools') from None
+        if not 2 <= len(items) <= 8:
+            raise ValueError('expected a mapping of 2-8 pools')
+        names, files = set(), set()
+        for name, pool in items:
+            if not isinstance(name, str) or not TICKET.fullmatch(name):
+                raise ValueError('invalid pool name')
+            if not isinstance(pool, Pool):
+                raise ValueError('pool %r is not a Pool instance' % name)
+            canonical = _canonical(pool.path)
+            if name in names:
+                raise ValueError('duplicate pool name')
+            if canonical in files:
+                raise ValueError('pool files must be distinct')
+            names.add(name)
+            files.add(canonical)
+        queue_canonical = _canonical(path_text)
+        if queue_canonical in files:
+            raise ValueError('queue path must not be a pool file')
+
+        self.path = path_text
+        self._queue_canonical = queue_canonical
+        self.pools = dict(items)
+        self._lock_path = path_text + '.lock'
+        # Ensure the serialization lock file exists before concurrent opens.
+        os.close(os.open(self._lock_path, os.O_RDWR | os.O_CREAT, 0o600))
+
+        with self._serialized():
+            with self._db() as db, db:
+                db.execute('BEGIN IMMEDIATE')
+                db.execute('CREATE TABLE IF NOT EXISTS queue_pools ('
+                           'name TEXT PRIMARY KEY, path TEXT NOT NULL)')
+                db.execute('CREATE TABLE IF NOT EXISTS gang_tickets ('
+                           'ticket TEXT PRIMARY KEY, seq INTEGER NOT NULL '
+                           'UNIQUE, alternatives TEXT NOT NULL, '
+                           "state TEXT NOT NULL CHECK(state IN "
+                           "('waiting','granted','finished')), "
+                           'chosen TEXT)')
+                db.execute('CREATE TABLE IF NOT EXISTS gang_meta ('
+                           'id INTEGER PRIMARY KEY CHECK(id=1), '
+                           'bypass_count INTEGER NOT NULL DEFAULT 0)')
+                db.execute('INSERT OR IGNORE INTO gang_meta(id) VALUES (1)')
+                stored = dict(db.execute(
+                    'SELECT name,path FROM queue_pools').fetchall())
+                wanted = {name: _canonical(pool.path)
+                          for name, pool in self.pools.items()}
+                if stored:
+                    if stored != wanted:
+                        raise ValueError(
+                            'pool mapping differs from the registered queue')
+                else:
+                    for name, value in wanted.items():
+                        db.execute(
+                            'INSERT INTO queue_pools VALUES (?,?)',
+                            (name, value))
+
+        # Bind every pool file to this queue.  A pool already bound to a
+        # different queue file is a mapping conflict and raises ValueError.
+        for name in sorted(self.pools):
+            result = self.pools[name].gang_register_queue(self._queue_canonical)
+            if result != 'ok':
+                raise RuntimeError('cannot register pool %r with queue' % name)
+
+    def _db(self, timeout=2):
+        return closing(sqlite3.connect(self.path, timeout=timeout))
+
+    @contextmanager
+    def _serialized(self):
+        descriptor = os.open(self._lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+
+    # -- validation and registration ---------------------------------------
+
+    def _normalize_alternatives(self, alternatives):
+        if isinstance(alternatives, (str, bytes, bytearray)):
+            raise ValueError('alternatives must be a sequence of combinations')
+        try:
+            raw_alternatives = list(alternatives)
+        except TypeError:
+            raise ValueError('alternatives must be a sequence of combinations'
+                             ) from None
+        if not 1 <= len(raw_alternatives) <= _GANG_MAX_ALTERNATIVES:
+            raise ValueError('at most 4 alternatives are allowed')
+        normalized = []
+        for combo in raw_alternatives:
+            if isinstance(combo, (str, bytes, bytearray)):
+                raise ValueError('each alternative must be a combo sequence')
+            try:
+                groups = list(combo)
+            except TypeError:
+                raise ValueError('invalid combination') from None
+            if not 1 <= len(groups) <= _GANG_MAX_COMBO_GROUPS:
+                raise ValueError('a combination needs 1-8 pool groups')
+            parsed = []
+            seen = set()
+            for group in groups:
+                try:
+                    name, slots = group
+                except (TypeError, ValueError):
+                    raise ValueError('invalid (pool, slots) group') from None
+                if not isinstance(name, str) or not TICKET.fullmatch(name):
+                    raise ValueError('invalid pool name in combination')
+                if name not in self.pools:
+                    raise ValueError('combination references unknown pool %r'
+                                     % name)
+                # type(...) is exact: bool is a subclass of int but must be
+                # rejected even though isinstance(True, int) is true.
+                if type(slots) is not int:
+                    raise ValueError('slot count must be an integer')
+                if not 1 <= slots <= _GANG_MAX_SLOTS:
+                    raise ValueError('slot count must be in 1..4096')
+                if name in seen:
+                    raise ValueError('duplicate pool in one combination')
+                seen.add(name)
+                parsed.append((name, slots))
+            # Internal order is irrelevant to identity and the public shape
+            # is always sorted by pool name; preference order between the
+            # alternatives themselves is preserved.
+            parsed.sort(key=lambda pair: pair[0])
+            normalized.append(tuple(parsed))
+        return tuple(normalized)
+
+    def _read_ticket(self, ticket):
+        with self._db() as db:
+            row = db.execute(
+                'SELECT seq, alternatives, state, chosen FROM gang_tickets '
+                'WHERE ticket=?', (ticket,)).fetchone()
+        if row is None:
+            return None
+        return {
+            'seq': row[0],
+            'alternatives': _gang_parse_alternatives(row[1]),
+            'state': row[2],
+            'chosen': _gang_parse_combo(row[3]) if row[3] is not None else None,
+        }
+
+    def _waiting_order(self):
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT ticket, seq, alternatives FROM gang_tickets "
+                "WHERE state='waiting' ORDER BY seq").fetchall()
+        return [{'ticket': ticket, 'seq': seq,
+                 'alternatives': _gang_parse_alternatives(alts)}
+                for ticket, seq, alts in rows]
+
+    def submit(self, ticket, alternatives):
+        """Register a gang job, or replay the current result of its ticket.
+
+        A repeated submit with the identical canonical alternatives returns
+        the ticket's current ``(state, combination)`` and never changes the
+        first-submission order.  Changed combinations or preference order raise
+        ValueError without modifying any decision.
+        """
+        ticket = _validate_ticket(ticket)
+        normalized = self._normalize_alternatives(alternatives)
+        with self._serialized():
+            with self._db() as db, db:
+                db.execute('BEGIN IMMEDIATE')
+                row = db.execute(
+                    'SELECT alternatives, state, chosen FROM gang_tickets '
+                    'WHERE ticket=?', (ticket,)).fetchone()
+                if row is None:
+                    count = db.execute(
+                        'SELECT COUNT(*) FROM gang_tickets').fetchone()[0]
+                    if count >= _GANG_MAX_TICKETS:
+                        raise ValueError('too many gang queue tickets')
+                    seq = db.execute(
+                        'SELECT COALESCE(MAX(seq), 0) + 1 FROM gang_tickets'
+                    ).fetchone()[0]
+                    db.execute(
+                        'INSERT INTO gang_tickets '
+                        '(ticket, seq, alternatives, state, chosen) '
+                        'VALUES (?, ?, ?, ?, NULL)',
+                        (ticket, seq,
+                         _gang_dump_alternatives(normalized), 'waiting'))
+                    return ('waiting', None)
+                stored = _gang_parse_alternatives(row[0])
+                if stored != normalized:
+                    raise ValueError(
+                        'ticket alternatives differ from the registration')
+                state = row[1]
+                if state == 'granted':
+                    return ('granted', _gang_parse_combo(row[2]))
+                if state == 'finished':
+                    return ('finished', None)
+                return ('waiting', None)
+
+    def status(self, ticket):
+        """Return ``(state, combination)`` for a registered ticket, else None."""
+        ticket = _validate_ticket(ticket)
+        record = self._read_ticket(ticket)
+        if record is None:
+            return None
+        if record['state'] == 'granted':
+            return ('granted', record['chosen'])
+        return (record['state'], None)
+
+    # -- scheduling ---------------------------------------------------------
+
+    def _combo_feasible(self, combo, floor_aware, deadline):
+        """Check one combo against one shared old-rule facet per pool."""
+        for name, slots in combo:
+            pool = self.pools[name]
+            remaining = max(0.05, deadline - time.monotonic())
+            try:
+                fit = pool.gang_can_take(
+                    slots, floor_aware, timeout=min(2.0, remaining))
+            except sqlite3.Error:
+                raise _GangUnconfirmable(name) from None
+            if not fit:
+                return False
+        return True
+
+    def _select(self, waiting, index, deadline):
+        """Apply head priority and the one-bypass rule for ``waiting[index]``.
+
+        Returns the decision dict when this dispatch call owns the selected
+        grant, or None when the ticket must keep waiting (head priority or an
+        earlier later ticket wins).  The scheduler never grants a ticket other
+        than the one this call was asked to dispatch.
+        """
+        head = waiting[0]
+        # The head first gets its first combination that fits the REAL
+        # margins; its own floor never blocks the head itself.
+        for combo in head['alternatives']:
+            if self._combo_feasible(combo, False, deadline):
+                if waiting[index]['ticket'] == head['ticket']:
+                    return {'ticket': head['ticket'], 'combo': combo,
+                            'bypass': False, 'head': head['ticket']}
+                return None
+        # Head cannot form any combination: the first dispatchable ticket
+        # after it wins.  Existing head floors constrain later queue jobs;
+        # with no floor row yet the check is identical to the real rule, so
+        # the first successful crossing is never limited by a floor.
+        for candidate in waiting[1:index + 1]:
+            for combo in candidate['alternatives']:
+                if self._combo_feasible(combo, True, deadline):
+                    if candidate['ticket'] == waiting[index]['ticket']:
+                        return {'ticket': candidate['ticket'], 'combo': combo,
+                                'bypass': True, 'head': head['ticket']}
+                    # An earlier ticket beyond the head is the winner; this
+                    # call can only dispatch its own ticket.
+                    return None
+        return None
+
+    def _rollback_grants(self, ticket, combo):
+        for name, _slots in combo:
+            self.pools[name].gang_release(ticket)
+
+    def _publish(self, decision):
+        """Commit grants, bypass count and the head floor together-ish.
+
+        Pool slot rows and floor rows are committed per pool first; the queue
+        grant plus bypass count is committed last so a retry of an
+        interrupted publish converges via the idempotent gang rows.  Returns
+        'ok', 'waiting' (capacity vanished at commit; no decision consumed)
+        or 'unknown' (state could not be confirmed).
+        """
+        ticket = decision['ticket']
+        combo = decision['combo']
+        bypass = decision['bypass']
+        head_ticket = decision['head']
+
+        grant_results = []
+        for name, slots in combo:
+            result = self.pools[name].gang_grant(
+                ticket, slots, self._queue_canonical, floor=bypass)
+            grant_results.append((name, result))
+            if result == 'full':
+                # A race with old admissions consumed the last slots; undo the
+                # deductions already made and let the caller re-schedule.
+                self._rollback_grants(ticket, combo)
+                return 'waiting'
+            if result in ('unknown', 'conflict'):
+                self._rollback_grants(ticket, combo)
+                return 'unknown'
+
+        if bypass:
+            head_record = self._read_ticket(head_ticket)
+            if head_record is None or head_record['state'] != 'waiting':
+                # The head left between selection and publish; drop this
+                # bypass attempt rather than installing a stale floor.
+                self._rollback_grants(ticket, combo)
+                return 'waiting'
+            preferred = head_record['alternatives'][0]
+            for name, need in preferred:
+                if self.pools[name].gang_set_floor(head_ticket, need) != 'ok':
+                    self._rollback_grants(ticket, combo)
+                    return 'unknown'
+        else:
+            # The head itself is leaving the waiting queue: its old floor,
+            # if any, dies immediately in every pool.
+            for pool in self.pools.values():
+                if pool.gang_clear_floor() != 'ok':
+                    self._rollback_grants(ticket, combo)
+                    return 'unknown'
+
+        try:
+            with self._db() as db, db:
+                db.execute('BEGIN IMMEDIATE')
+                cursor = db.execute(
+                    "UPDATE gang_tickets SET state='granted', chosen=? "
+                    'WHERE ticket=? AND state=\'waiting\'',
+                    (_gang_dump_combo(combo), ticket))
+                if cursor.rowcount != 1:
+                    # The ticket reached a terminal state through another
+                    # path; the idempotent pool rows already match.
+                    return 'unknown'
+                if bypass:
+                    db.execute(
+                        'UPDATE gang_meta SET bypass_count=bypass_count+1 '
+                        'WHERE id=1')
+        except sqlite3.Error:
+            return 'unknown'
+        return 'ok'
+
+    def dispatch(self, ticket, *, checkpoint=None):
+        """Grant this ticket when the scheduler selects it.
+
+        Returns ``(state, combination)``.  A waiting call that is not selected
+        returns ``('waiting', None)``; unconfirmable pool state returns
+        ``('unknown', None)`` within two seconds.  Terminal replays and
+        no-change waiting calls never invoke ``checkpoint``; a publish calls
+        it with ``'before_publish'`` just before the irreversible commit and
+        with ``'after_publish'`` once every durable effect is visible.
+        """
+        ticket = _validate_ticket(ticket)
+        if checkpoint is not None and not callable(checkpoint):
+            raise ValueError('checkpoint must be callable')
+        with self._serialized():
+            record = self._read_ticket(ticket)
+            if record is None:
+                raise ValueError('ticket is not registered')
+            if record['state'] == 'granted':
+                return ('granted', record['chosen'])
+            if record['state'] == 'finished':
+                return ('finished', None)
+
+            waiting = self._waiting_order()
+            try:
+                index = next(i for i, item in enumerate(waiting)
+                             if item['ticket'] == ticket)
+            except StopIteration:
+                # Row says waiting but the ordered list missed it (should be
+                # impossible under the queue lock); treat as no-change wait.
+                return ('waiting', None)
+
+            # Only pools touched by the head..this-ticket slice of the queue
+            # can influence this dispatch's selection.  Lock them in sorted
+            # order with a bounded wait so an external lock holder produces
+            # unknown well inside the two-second budget.
+            relevant = set()
+            for item in waiting[:index + 1]:
+                for combo in item['alternatives']:
+                    relevant.update(name for name, _slots in combo)
+            lock_paths = [self.pools[name].path for name in sorted(relevant)]
+            deadline = time.monotonic() + _GANG_DISPATCH_BUDGET
+            try:
+                with _file_locks(lock_paths, timeout=_GANG_LOCK_TIMEOUT):
+                    try:
+                        decision = self._select(waiting, index, deadline)
+                    except _GangUnconfirmable:
+                        return ('unknown', None)
+                    if decision is None:
+                        return ('waiting', None)
+                    # The selected combination is fixed and final; no
+                    # irreversible promise has been made yet.
+                    if checkpoint is not None:
+                        checkpoint('before_publish')
+                    outcome = self._publish(decision)
+            except _PoolLockTimeout:
+                return ('unknown', None)
+
+            if outcome == 'ok':
+                if checkpoint is not None:
+                    # Commitment is durable and queryable after reopen and the
+                    # HTTP entries are already bound by it; the caller has not
+                    # yet received the return value.
+                    checkpoint('after_publish')
+                return ('granted', decision['combo'])
+            if outcome == 'unknown':
+                return ('unknown', None)
+            return ('waiting', None)
+
+    def finish(self, ticket):
+        """Withdraw a waiting ticket or release every slot of a granted one.
+
+        A finished ticket can never be dispatched again; repeated calls replay
+        ``('finished', None)``.  Release is only reported finished after every
+        involved pool confirms its deletion, so a partial release never looks
+        complete.
+        """
+        ticket = _validate_ticket(ticket)
+        with self._serialized():
+            record = self._read_ticket(ticket)
+            if record is None:
+                raise ValueError('ticket is not registered')
+            if record['state'] == 'finished':
+                return ('finished', None)
+
+            if record['state'] == 'granted':
+                combo = record['chosen']
+                for name, _slots in combo:
+                    if self.pools[name].gang_release(ticket) != 'ok':
+                        return ('unknown', None)
+                self._set_state_finished(ticket)
+                return ('finished', None)
+
+            # Waiting withdrawal: remove any defensive partial rows, and if
+            # this ticket is the current head, drop its floor before the
+            # queue state flips so a failed cleanup can be retried.
+            head = self._waiting_order()[0] if self._waiting_order() else None
+            is_head = head is not None and head['ticket'] == ticket
+            for pool in self.pools.values():
+                if pool.gang_release(ticket) != 'ok':
+                    return ('unknown', None)
+            if is_head:
+                for pool in self.pools.values():
+                    if pool.gang_clear_floor() != 'ok':
+                        return ('unknown', None)
+            self._set_state_finished(ticket)
+            return ('finished', None)
+
+    def _set_state_finished(self, ticket):
+        with self._db() as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute("UPDATE gang_tickets SET state='finished' "
+                       'WHERE ticket=?', (ticket,))
+
+    def bypass_count(self):
+        """Current number of effective head-crossing grants (observability)."""
+        with self._db() as db:
+            row = db.execute('SELECT bypass_count FROM gang_meta '
+                             'WHERE id=1').fetchone()
+        return int(row[0]) if row else 0
+
