@@ -2756,3 +2756,10 @@ class GangQueue:
                              'WHERE id=1').fetchone()
         return int(row[0]) if row else 0
 
+
+# Incremental audit facets and offline PUT rehearsal live in their own
+# module so offline tools need not import the HTTP machinery; re-export the
+# public names through the reservations package contract.
+from pool_audit import NAMESPACES as AUDIT_NAMESPACES  # noqa: E402
+from pool_audit import PoolExport, PoolMirror  # noqa: E402
+
